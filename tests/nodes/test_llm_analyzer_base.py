@@ -49,11 +49,22 @@ class TestEstimateTokens:
     def test_empty_string(self) -> None:
         assert estimate_tokens("") == 0
 
-    def test_approximation(self) -> None:
-        assert estimate_tokens("a" * 400) == 100
+    def test_nonempty_string_is_positive(self) -> None:
+        # With a real tokenizer, even a 2-char string is at least 1 token
+        # (chars/4 would have rounded "hi" down to 0).
+        assert estimate_tokens("hi") >= 1
 
-    def test_short_string(self) -> None:
-        assert estimate_tokens("hi") == 0  # 2 // 4 == 0
+    def test_dense_content_not_undercounted(self) -> None:
+        # The original chars/4 heuristic badly undercounts symbol-dense /
+        # non-English content, letting batches blow past the model's real
+        # context limit.  A real tokenizer must not undercount it.
+        dense = "".join("日本語のテキスト{}[]" for _ in range(50))
+        assert estimate_tokens(dense) > len(dense) // 4
+
+    def test_fallback_to_chars_per_token(self) -> None:
+        # When tiktoken is unavailable, fall back to the chars/4 approximation.
+        with patch("skillspector.llm_analyzer_base._get_encoder", return_value=None):
+            assert estimate_tokens("a" * 400) == 100
 
 
 # ---------------------------------------------------------------------------
@@ -99,11 +110,27 @@ class TestChunkFileByLines:
         _, start2, _ = chunks[1]
         assert start2 <= end1  # overlap exists
 
-    def test_single_very_long_line(self) -> None:
+    def test_single_very_long_line_is_split(self) -> None:
+        # A single line larger than the budget must be hard-split so no chunk
+        # overflows the model's context window (regression: previously emitted
+        # one oversized chunk that crashed the LLM call).
         content = "x" * 100_000 + "\n"
-        chunks = chunk_file_by_lines(content, max_tokens=100)
-        assert len(chunks) == 1
-        assert chunks[0][1] == 1
+        max_tokens = 100
+        chunks = chunk_file_by_lines(content, max_tokens=max_tokens)
+        assert len(chunks) > 1
+        assert all(estimate_tokens(text) <= max_tokens for text, _, _ in chunks)
+        # All pieces belong to the one physical line.
+        assert all(start == 1 and end == 1 for _, start, end in chunks)
+        # Round-trips back to the original line content (newline kept).
+        assert "".join(text for text, _, _ in chunks) == "x" * 100_000 + "\n"
+
+    def test_oversized_line_among_normal_lines(self) -> None:
+        content = "short\n" + "y" * 50_000 + "\n" + "tail\n"
+        max_tokens = 100
+        chunks = chunk_file_by_lines(content, max_tokens=max_tokens)
+        assert all(estimate_tokens(text) <= max_tokens for text, _, _ in chunks)
+        joined = "".join(text for text, _, _ in chunks)
+        assert "short" in joined and "tail" in joined
 
 
 # ---------------------------------------------------------------------------

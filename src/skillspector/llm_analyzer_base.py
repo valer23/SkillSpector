@@ -30,7 +30,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, Field
@@ -42,9 +42,34 @@ from skillspector.models import Finding
 
 logger = get_logger(__name__)
 
-# OpenAI suggests ~4 chars per token for English text with BPE tokenizers.
+# Fallback ratio when no tokenizer is available.  OpenAI suggests ~4 chars per
+# token for English prose, but this badly *under*counts dense / single-symbol /
+# non-English content (often closer to ~1 char/token), which can blow past the
+# model's real context limit.  Prefer the tiktoken-based count below.
 CHARS_PER_TOKEN = 4
 CHUNK_OVERLAP_LINES = 50
+
+# Sentinel: ``None`` = not yet resolved, ``False`` = tiktoken unavailable.
+_ENCODER: Any = None
+
+
+def _get_encoder() -> Any:
+    """Return a cached tiktoken encoder, or ``None`` if tiktoken is unavailable.
+
+    ``o200k_base`` is the modern OpenAI/GPT encoding; it is a far better
+    approximation of real token counts than chars/4 across providers, even
+    where it is not the model's exact tokenizer.
+    """
+    global _ENCODER
+    if _ENCODER is None:
+        try:
+            import tiktoken
+
+            _ENCODER = tiktoken.get_encoding("o200k_base")
+        except Exception:  # pragma: no cover - tiktoken missing/offline
+            logger.debug("tiktoken unavailable; falling back to chars/4 estimate")
+            _ENCODER = False
+    return _ENCODER or None
 
 
 # ---------------------------------------------------------------------------
@@ -90,8 +115,40 @@ class LLMAnalysisResult(BaseModel):
 
 
 def estimate_tokens(text: str) -> int:
-    """Approximate token count from character length."""
+    """Estimate the token count of *text*.
+
+    Uses a real BPE tokenizer (tiktoken ``o200k_base``) when available, which
+    keeps batch budgeting accurate for dense or non-English content.  Falls
+    back to a crude chars/4 approximation when tiktoken is missing.
+    """
+    enc = _get_encoder()
+    if enc is not None:
+        try:
+            return len(enc.encode(text, disallowed_special=()))
+        except Exception:  # pragma: no cover - defensive
+            pass
     return len(text) // CHARS_PER_TOKEN
+
+
+def _split_text_by_tokens(text: str, max_tokens: int) -> list[str]:
+    """Hard-split *text* into pieces that each fit within *max_tokens*.
+
+    Used for single lines too large to fit a chunk on their own (e.g. minified
+    bundles or one-line JSON blobs), which line-based chunking cannot break up.
+    Splits on token boundaries when a tokenizer is available, else on chars.
+    """
+    max_tokens = max(max_tokens, 1)
+    enc = _get_encoder()
+    if enc is not None:
+        try:
+            toks = enc.encode(text, disallowed_special=())
+            pieces = [enc.decode(toks[i : i + max_tokens]) for i in range(0, len(toks), max_tokens)]
+            return pieces or [""]
+        except Exception:  # pragma: no cover - defensive
+            pass
+    max_chars = max(max_tokens * CHARS_PER_TOKEN, 1)
+    pieces = [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
+    return pieces or [""]
 
 
 # ---------------------------------------------------------------------------
@@ -143,14 +200,26 @@ def chunk_file_by_lines(
 
     chunks: list[tuple[str, int, int]] = []
     start_idx = 0
+    n = len(lines)
 
-    while start_idx < len(lines):
+    while start_idx < n:
+        # A single line larger than the whole budget cannot be packed with
+        # others — hard-split it on token boundaries so no chunk overflows.
+        if estimate_tokens(lines[start_idx]) > max_tokens:
+            line_no = start_idx + 1
+            for piece in _split_text_by_tokens(lines[start_idx], max_tokens):
+                chunks.append((piece, line_no, line_no))
+            start_idx += 1
+            continue
+
         token_count = 0
         end_idx = start_idx
 
-        while end_idx < len(lines):
+        while end_idx < n:
             line_tokens = estimate_tokens(lines[end_idx])
-            if token_count + line_tokens > max_tokens and end_idx > start_idx:
+            if end_idx > start_idx and (
+                token_count + line_tokens > max_tokens or line_tokens > max_tokens
+            ):
                 break
             token_count += line_tokens
             end_idx += 1
@@ -158,7 +227,7 @@ def chunk_file_by_lines(
         chunk_text = "".join(lines[start_idx:end_idx])
         chunks.append((chunk_text, start_idx + 1, end_idx))  # 1-indexed
 
-        if end_idx >= len(lines):
+        if end_idx >= n:
             break
 
         next_start = end_idx - overlap_lines
